@@ -1,5 +1,11 @@
 import { Candle, ConnectionStatus, MarketSymbol, TickerData, TimeframeId } from '../types/chart';
 import { getBucketStartTime } from './timeframeManager';
+import {
+  DirectMarketFallbackStream,
+  fetchDirectCandles,
+  fetchDirectTickers,
+  parseJsonSafe,
+} from './directMarketFallback';
 
 export interface MarketTickEvent {
   market: MarketSymbol;
@@ -19,6 +25,8 @@ export class MarketDataClient {
   private ws: WebSocket | null = null;
   private reconnectTimer: number | null = null;
   private pingTimer: number | null = null;
+  private fallbackDelayTimer: number | null = null;
+  private fallbackStream: DirectMarketFallbackStream | null = null;
   private reconnectAttempts = 0;
   private disposed = false;
   private callbacks: MarketStreamCallbacks;
@@ -41,12 +49,27 @@ export class MarketDataClient {
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}/ws`;
 
+    // Start direct browser live fallback if local /ws does not connect within 2.5s
+    if (!this.fallbackStream?.isActive() && this.fallbackDelayTimer === null) {
+      this.fallbackDelayTimer = window.setTimeout(() => {
+        this.fallbackDelayTimer = null;
+        if (!this.disposed && (!this.ws || this.ws.readyState !== WebSocket.OPEN)) {
+          this.ensureFallbackStream();
+        }
+      }, 2500);
+    }
+
     try {
       const ws = new WebSocket(wsUrl);
       this.ws = ws;
 
       ws.onopen = () => {
         this.reconnectAttempts = 0;
+        if (this.fallbackDelayTimer !== null) {
+          clearTimeout(this.fallbackDelayTimer);
+          this.fallbackDelayTimer = null;
+        }
+        this.fallbackStream?.stop();
         this.startPing();
       };
 
@@ -102,7 +125,7 @@ export class MarketDataClient {
       ws.onclose = () => {
         this.stopPing();
         if (!this.disposed) {
-          this.callbacks.onStatusChange('DISCONNECTED');
+          this.ensureFallbackStream();
           this.scheduleReconnect();
         }
       };
@@ -115,9 +138,34 @@ export class MarketDataClient {
         }
       };
     } catch {
-      this.callbacks.onStatusChange('DISCONNECTED');
+      this.ensureFallbackStream();
       this.scheduleReconnect();
     }
+  }
+
+  private ensureFallbackStream(): void {
+    if (this.disposed) return;
+    if (!this.fallbackStream) {
+      this.fallbackStream = new DirectMarketFallbackStream({
+        onStatus: (status) => {
+          if (!this.disposed && (!this.ws || this.ws.readyState !== WebSocket.OPEN)) {
+            this.callbacks.onStatusChange(status);
+          }
+        },
+        onTickers: (tickers) => {
+          if (!this.disposed && (!this.ws || this.ws.readyState !== WebSocket.OPEN)) {
+            this.callbacks.onTickersUpdate(tickers);
+          }
+        },
+        onTick: (market, price, volume, timestamp, ticker) => {
+          if (this.disposed || (this.ws && this.ws.readyState === WebSocket.OPEN)) return;
+          if (timestamp < this.lastTickTimestamp[market]) return;
+          this.lastTickTimestamp[market] = timestamp;
+          this.callbacks.onTick({ market, price, volume, timestamp, ticker });
+        },
+      });
+    }
+    this.fallbackStream.start();
   }
 
   private startPing(): void {
@@ -139,7 +187,7 @@ export class MarketDataClient {
   private scheduleReconnect(): void {
     if (this.disposed || this.reconnectTimer !== null) return;
     this.reconnectAttempts += 1;
-    const delay = Math.min(12_000, 800 * Math.pow(1.5, Math.min(this.reconnectAttempts, 6)));
+    const delay = Math.min(20_000, 1200 * Math.pow(1.6, Math.min(this.reconnectAttempts, 6)));
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = null;
       this.connect();
@@ -168,6 +216,11 @@ export class MarketDataClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+    if (this.fallbackDelayTimer !== null) {
+      clearTimeout(this.fallbackDelayTimer);
+      this.fallbackDelayTimer = null;
+    }
+    this.fallbackStream?.stop();
     this.cleanupSocket();
   }
 }
@@ -283,10 +336,26 @@ export function getInitialTickersSync(): PreloadedTickersPayload | null {
 }
 
 export async function consumeInitialTickersPromise(): Promise<PreloadedTickersPayload | null> {
-  if (typeof window === 'undefined' || !window.__LV_INITIAL_TICKERS__) return null;
-  const entry = window.__LV_INITIAL_TICKERS__;
-  window.__LV_INITIAL_TICKERS__ = undefined;
-  return entry.resolved ?? (await entry.promise);
+  if (typeof window !== 'undefined' && window.__LV_INITIAL_TICKERS__) {
+    const entry = window.__LV_INITIAL_TICKERS__;
+    window.__LV_INITIAL_TICKERS__ = undefined;
+    const pre = entry.resolved ?? (await entry.promise);
+    if (pre && pre.tickers && Object.keys(pre.tickers).length > 0) {
+      return pre;
+    }
+  }
+  try {
+    const res = await fetch('/api/tickers', { cache: 'no-store', headers: { Accept: 'application/json' } });
+    if (res.ok) {
+      const parsed = await parseJsonSafe<PreloadedTickersPayload>(res);
+      if (parsed?.tickers && Object.keys(parsed.tickers).length > 0) {
+        return parsed;
+      }
+    }
+  } catch {
+    // Fall back to CORS-safe live ticker feeds below
+  }
+  return await fetchDirectTickers();
 }
 
 /** Keep all cached timeframes for a market synchronized on live WebSocket ticks */
@@ -305,6 +374,54 @@ export function updateCachedCandlesWithTick(
     applyTickToCandles(entry.candles, price, volume, timestampMs, tf);
     entry.fetchedAt = Date.now();
   }
+}
+
+async function fetchBackendKlinesWithRetry(
+  url: string,
+  signal?: AbortSignal
+): Promise<{ candles: Candle[]; connectionStatus: ConnectionStatus } | null> {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
+    try {
+      const res = await fetch(url, {
+        signal,
+        cache: 'no-store',
+        headers: { Accept: 'application/json' },
+      });
+      const data = await parseJsonSafe<{
+        candles?: Candle[];
+        connectionStatus?: ConnectionStatus;
+        error?: string;
+      }>(res);
+      if (!res.ok) {
+        if (res.status >= 500 && attempt === 0) {
+          await new Promise((r) => window.setTimeout(r, 350));
+          continue;
+        }
+        return null;
+      }
+      const candles = deduplicateAndSortCandles(data.candles ?? []);
+      if (candles.length === 0) {
+        return null;
+      }
+      return {
+        candles,
+        connectionStatus: data.connectionStatus ?? 'DELAYED',
+      };
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw err;
+      }
+      if (attempt === 0) {
+        await new Promise((r) => window.setTimeout(r, 350));
+        continue;
+      }
+      return null;
+    }
+  }
+  return null;
 }
 
 export async function fetchCandles(params: {
@@ -358,19 +475,20 @@ export async function fetchCandles(params: {
     }
 
     const requestPromise = (async () => {
-      const res = await fetch(url);
-      const data = (await res.json()) as {
-        candles?: Candle[];
-        connectionStatus?: ConnectionStatus;
-        error?: string;
-      };
-      if (!res.ok) {
-        throw new Error(data.error || `Market data error (${res.status})`);
+      const backend = await fetchBackendKlinesWithRetry(url);
+      if (backend && backend.candles.length > 0) {
+        setCachedCandlesEntry(params.market, params.interval, backend.candles, backend.connectionStatus);
+        return backend;
       }
-      const candles = deduplicateAndSortCandles(data.candles ?? []);
-      const connectionStatus = data.connectionStatus ?? 'DELAYED';
-      setCachedCandlesEntry(params.market, params.interval, candles, connectionStatus);
-      return { candles, connectionStatus };
+      // If /api/klines returned HTML (<!DOCTYPE...), 404, 502 or timed out, seamlessly use CORS-safe direct market feeds
+      const direct = await fetchDirectCandles({
+        market: params.market,
+        interval: params.interval,
+        limit,
+      });
+      const candles = deduplicateAndSortCandles(direct.candles);
+      setCachedCandlesEntry(params.market, params.interval, candles, direct.connectionStatus);
+      return { candles, connectionStatus: direct.connectionStatus };
     })().finally(() => {
       IN_FLIGHT_KLINES.delete(cacheKey);
     });
@@ -383,18 +501,20 @@ export async function fetchCandles(params: {
     return result;
   }
 
-  const res = await fetch(url, { signal: params.signal });
-  const data = (await res.json()) as {
-    candles?: Candle[];
-    connectionStatus?: ConnectionStatus;
-    error?: string;
-  };
-  if (!res.ok) {
-    throw new Error(data.error || `Market data error (${res.status})`);
+  const backend = await fetchBackendKlinesWithRetry(url, params.signal);
+  if (backend && backend.candles.length > 0) {
+    return backend;
   }
+  const direct = await fetchDirectCandles({
+    market: params.market,
+    interval: params.interval,
+    limit,
+    endTime: params.endTime,
+    signal: params.signal,
+  });
   return {
-    candles: deduplicateAndSortCandles(data.candles ?? []),
-    connectionStatus: data.connectionStatus ?? 'DELAYED',
+    candles: deduplicateAndSortCandles(direct.candles),
+    connectionStatus: direct.connectionStatus,
   };
 }
 

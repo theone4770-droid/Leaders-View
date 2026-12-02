@@ -353,7 +353,7 @@ export default function App() {
     const timeoutId = window.setTimeout(() => {
       timedOut = true;
       controller.abort();
-    }, 10_000);
+    }, 14_000);
 
     // Clear stale candles from previous market/interval so old prices never flash or merge with live ticks
     candlesRef.current = [];

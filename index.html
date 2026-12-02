@@ -36,17 +36,35 @@
           m = m === 'BTCUSD' ? 'BTCUSD' : 'XAUUSD';
           var tf = JSON.parse(localStorage.getItem('lv_timeframe_v1_' + m) || '"15m"') || '15m';
           var url = '/api/klines?market=' + encodeURIComponent(m) + '&interval=' + encodeURIComponent(tf) + '&limit=400';
+          var parseJsonSafe = function (r) {
+            if (!r || !r.ok) return null;
+            var ct = (r.headers && r.headers.get && r.headers.get('content-type')) || '';
+            if (ct.indexOf('json') === -1) return null;
+            return r.json().catch(function () { return null; });
+          };
           var entry = { url: url, resolved: null, promise: null };
-          entry.promise = fetch(url)
-            .then(function (r) { return r.ok ? r.json() : null; })
-            .then(function (data) { entry.resolved = data; return data; })
+          entry.promise = fetch(url, { cache: 'no-store', headers: { Accept: 'application/json' } })
+            .then(parseJsonSafe)
+            .then(function (data) {
+              if (data && Array.isArray(data.candles) && data.candles.length > 0) {
+                entry.resolved = data;
+                return data;
+              }
+              return null;
+            })
             .catch(function () { return null; });
           window.__LV_INITIAL_KLINES__ = entry;
 
           var tickersEntry = { resolved: null, promise: null };
-          tickersEntry.promise = fetch('/api/tickers')
-            .then(function (r) { return r.ok ? r.json() : null; })
-            .then(function (data) { tickersEntry.resolved = data; return data; })
+          tickersEntry.promise = fetch('/api/tickers', { cache: 'no-store', headers: { Accept: 'application/json' } })
+            .then(parseJsonSafe)
+            .then(function (data) {
+              if (data && data.tickers) {
+                tickersEntry.resolved = data;
+                return data;
+              }
+              return null;
+            })
             .catch(function () { return null; });
           window.__LV_INITIAL_TICKERS__ = tickersEntry;
         } catch (e) {}

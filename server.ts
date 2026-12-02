@@ -93,6 +93,19 @@ const BINANCE_REST_BASES = [
 
 const binanceHostBlockedUntil = new Map<string, number>();
 
+async function parseJsonResponse<T>(res: Response, sourceLabel: string): Promise<T> {
+  const text = await res.text();
+  const trimmed = text.trimStart();
+  if (!trimmed || trimmed.startsWith('<')) {
+    throw new Error(`Non-JSON HTML response from ${sourceLabel}`);
+  }
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    throw new Error(`Invalid JSON payload from ${sourceLabel}`);
+  }
+}
+
 async function fetchSingleMirror<T>(base: string, endpointPath: string, timeoutMs: number): Promise<{ base: string; data: T }> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
@@ -108,7 +121,7 @@ async function fetchSingleMirror<T>(base: string, endpointPath: string, timeoutM
       }
       throw new Error(`HTTP ${res.status} from ${base}`);
     }
-    const data = (await res.json()) as T;
+    const data = await parseJsonResponse<T>(res, base);
     return { base, data };
   } finally {
     clearTimeout(timeout);
@@ -135,7 +148,7 @@ async function fetchBinanceFuturesJson<T>(endpointPath: string): Promise<T> {
       }
       throw new Error(`HTTP ${res.status} from ${base}`);
     }
-    return (await res.json()) as T;
+    return await parseJsonResponse<T>(res, base);
   } catch (err) {
     if (fapiFuturesBlockedUntil < Date.now()) {
       fapiFuturesBlockedUntil = Date.now() + 5 * 60_000;
@@ -483,8 +496,8 @@ async function fetchCoinbaseBtcCandles(
       : cbSpec.monthFactor
         ? cbSpec.monthFactor * 30
         : 1;
-  const totalBaseNeeded = Math.min(1400, clampedLimit * multiplier + multiplier);
-  const pagesNeeded = Math.min(4, Math.ceil(totalBaseNeeded / 350));
+  const totalBaseNeeded = Math.min(1150, clampedLimit * multiplier + multiplier);
+  const pagesNeeded = Math.min(4, Math.ceil(totalBaseNeeded / 285));
 
   let cursorEndSec = endTime ? Math.floor(endTime / 1000) : Math.floor(Date.now() / 1000);
   let allBase: Candle[] = [];
@@ -495,7 +508,7 @@ async function fetchCoinbaseBtcCandles(
     try {
       const qs = new URLSearchParams({ granularity: String(cbSpec.gran) });
       if (p > 0 || endTime) {
-        const spanSec = 340 * cbSpec.gran;
+        const spanSec = 285 * cbSpec.gran;
         const pageStartSec = startTime && pagesNeeded === 1
           ? Math.floor(startTime / 1000)
           : cursorEndSec - spanSec;
@@ -506,7 +519,7 @@ async function fetchCoinbaseBtcCandles(
         signal: controller.signal,
         headers: { Accept: 'application/json', 'User-Agent': 'LeadersView/1.0' },
       });
-      if (!res.ok) return null;
+      if (!res.ok) return allBase.length > 0 ? allBase : null;
       const raw = (await res.json()) as unknown[][];
       if (!Array.isArray(raw) || raw.length === 0) break;
       const parsed = parseCoinbaseCandles(raw);
@@ -2758,6 +2771,19 @@ async function startServer() {
         candles: [],
       });
     }
+  });
+
+  // Never allow /api/* requests to fall through into Vite SPA HTML fallback
+  app.all('/api/*', (_req, res) => {
+    res.status(404).json({ error: 'API route not found' });
+  });
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (req.path.startsWith('/api/')) {
+      const message = err instanceof Error ? err.message : 'Internal API error';
+      res.status(500).json({ error: message });
+      return;
+    }
+    next(err);
   });
 
   const isProd = process.env.NODE_ENV === 'production';
